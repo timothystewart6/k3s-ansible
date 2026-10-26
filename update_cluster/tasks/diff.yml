@@ -1,0 +1,391 @@
+---
+# Preflight: compare the Ansible inventory with the live cluster and compute
+# the membership plan (join / remove / re-join). Runs once on localhost; the
+# k3s_cluster play provides the inventory facts.
+
+- name: Assert the inventory defines the master group
+  ansible.builtin.assert:
+    that: (groups[group_name_master | default('master')] | default([]) | length) > 0
+    fail_msg: "The inventory must define the master group ({{ group_name_master | default('master') }})."
+
+- name: Check that the kubeconfig exists
+  ansible.builtin.stat:
+    path: "{{ kubeconfig }}"
+  register: k3s_update_kubeconfig
+
+- name: Refuse to run without a kubeconfig
+  ansible.builtin.fail:
+    msg: >-
+      kubeconfig {{ kubeconfig }} was not found. Run site.yml first (it fetches
+      one) or pass -e kubeconfig=/absolute/path.
+  when: not k3s_update_kubeconfig.stat.exists
+
+- name: List the nodes registered in the live cluster
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Node
+    kubeconfig: "{{ kubeconfig }}"
+  register: k3s_update_live
+
+- name: Collect the live node roles, readiness and versions
+  ansible.builtin.set_fact:
+    k3s_update_live_role_map: >-
+      {{
+        k3s_update_live_role_map | default({})
+        | combine({item.metadata.name:
+          'master'
+          if (item.metadata.labels | default({})
+              .get('node-role.kubernetes.io/control-plane')
+              or item.metadata.labels | default({})
+              .get('node-role.kubernetes.io/master'))
+          else 'agent'})
+      }}
+    k3s_update_unready_live_names: >-
+      {{
+        (k3s_update_unready_live_names | default([]))
+        + ([item.metadata.name]
+           if (item.status.conditions | default([])
+               | selectattr('type', 'eq', 'Ready')
+               | map(attribute='status') | first | default('Unknown')) != 'True'
+           else [])
+      }}
+    k3s_update_live_versions: >-
+      {{
+        ((k3s_update_live_versions | default([]))
+         + [item.status.nodeInfo.kubeletVersion | default('unknown')])
+        | unique | sort | list
+      }}
+  loop: "{{ k3s_update_live.resources | default([]) }}"
+  loop_control:
+    label: "{{ item.metadata.name | default('?') }}"
+
+- name: Collect the inventory and live node names
+  ansible.builtin.set_fact:
+    k3s_update_inventory_master_names: >-
+      {{
+        groups[group_name_master | default('master')]
+        | map('extract', hostvars, ['ansible_facts', 'hostname'])
+        | list
+      }}
+    k3s_update_inventory_agent_names: >-
+      {{
+        groups['node'] | default([])
+        | map('extract', hostvars, ['ansible_facts', 'hostname'])
+        | list
+      }}
+    k3s_update_live_names: "{{ k3s_update_live.resources | default([]) | map(attribute='metadata.name') | list }}"
+    k3s_update_live_master_names: >-
+      {{
+        k3s_update_live_role_map | dict2items
+        | selectattr('value', 'eq', 'master')
+        | map(attribute='key') | sort | list
+      }}
+    k3s_update_live_agent_names: >-
+      {{
+        k3s_update_live_role_map | dict2items
+        | selectattr('value', 'eq', 'agent')
+        | map(attribute='key') | sort | list
+      }}
+
+- name: Compute the nodes to join, remove and the role changes
+  ansible.builtin.set_fact:
+    k3s_update_inventory_names: "{{ k3s_update_inventory_master_names + k3s_update_inventory_agent_names }}"
+    k3s_update_new_master_names: "{{ k3s_update_inventory_master_names | difference(k3s_update_live_names) | sort }}"
+    k3s_update_new_agent_names: >-
+      {{ k3s_update_inventory_agent_names | difference(k3s_update_live_names) | sort }}
+    k3s_update_stale_names: "{{ k3s_update_live_names | difference(k3s_update_inventory_names) | sort }}"
+    k3s_update_stale_master_names: >-
+      {{ k3s_update_stale_names | intersect(k3s_update_live_master_names) | sort }}
+    k3s_update_role_changes: >-
+      {{
+        ((k3s_update_inventory_master_names | difference(k3s_update_live_master_names))
+         + (k3s_update_inventory_agent_names | difference(k3s_update_live_agent_names)))
+        | select('in', k3s_update_live_names)
+        | sort | unique | list
+      }}
+
+- name: Select the unhealthy nodes to re-join
+  ansible.builtin.set_fact:
+    k3s_update_unready_inventory_names: >-
+      {{ (k3s_update_unready_live_names | default([])) | intersect(k3s_update_inventory_names) | sort }}
+    k3s_update_rejoin_names: >-
+      {{ k3s_update_unready_inventory_names if (update_cluster_rejoin_unhealthy | default(false) | bool) else [] }}
+
+- name: Delete the Node objects of unhealthy nodes that will be re-joined
+  kubernetes.core.k8s:
+    api_version: v1
+    kind: Node
+    name: "{{ item }}"
+    state: absent
+    kubeconfig: "{{ kubeconfig }}"
+    on_missing_state: noop
+  loop: "{{ k3s_update_rejoin_names }}"
+  loop_control:
+    label: "{{ item }}"
+  when:
+    - k3s_update_rejoin_names | length > 0
+    - not ansible_check_mode
+
+- name: Include the re-joined nodes in the join lists
+  ansible.builtin.set_fact:
+    k3s_update_new_master_names: >-
+      {{
+        (k3s_update_new_master_names
+         + (k3s_update_rejoin_names | intersect(k3s_update_inventory_master_names)))
+        | sort | unique | list
+      }}
+    k3s_update_new_agent_names: >-
+      {{
+        (k3s_update_new_agent_names
+         + (k3s_update_rejoin_names | intersect(k3s_update_inventory_agent_names)))
+        | sort | unique | list
+      }}
+
+- name: Refuse a node that is in both the master and the node group
+  ansible.builtin.assert:
+    that: (k3s_update_inventory_master_names | intersect(k3s_update_inventory_agent_names)) | length == 0
+    fail_msg: >-
+      A node appears in both the master and the node group:
+      {{ k3s_update_inventory_master_names | intersect(k3s_update_inventory_agent_names) | list }}.
+      Move it to a single group.
+
+- name: Build the inventory hostname to host map
+  ansible.builtin.set_fact:
+    k3s_update_hostname_map: >-
+      {{ k3s_update_hostname_map | default({}) | combine({item: hostvars[item].ansible_facts.hostname}) }}
+  loop: "{{ groups['k3s_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Map the join lists to inventory hosts
+  ansible.builtin.set_fact:
+    k3s_update_new_master_hosts: >-
+      {{
+        k3s_update_hostname_map | dict2items
+        | selectattr('value', 'in', k3s_update_new_master_names)
+        | map(attribute='key') | sort | list
+      }}
+    k3s_update_new_agent_hosts: >-
+      {{
+        k3s_update_hostname_map | dict2items
+        | selectattr('value', 'in', k3s_update_new_agent_names)
+        | map(attribute='key') | sort | list
+      }}
+
+- name: Assign the nodes that will join as control plane
+  ansible.builtin.add_host:
+    hostname: "{{ item }}"
+    groups: k3s_new_master
+  loop: "{{ k3s_update_new_master_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Assign the nodes that will join as workers
+  ansible.builtin.add_host:
+    hostname: "{{ item }}"
+    groups: k3s_new_agent
+  loop: "{{ k3s_update_new_agent_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Assert the first inventory master is part of the live cluster
+  ansible.builtin.assert:
+    that: >-
+      hostvars[groups[group_name_master | default('master')][0]].ansible_facts.hostname
+      in k3s_update_live_names
+    fail_msg: >-
+      The first host of the master group is not a registered cluster node. The
+      join flow assumes an existing master is first in the group; reorder the
+      inventory so an existing live master comes first.
+
+- name: Probe the token files on the first live master
+  become: true
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /var/lib/rancher/k3s/server/token
+    - /var/lib/rancher/k3s/server/node-token
+  register: k3s_update_token_paths
+  delegate_to: "{{ groups[group_name_master | default('master')][0] }}"
+  failed_when: false
+
+- name: Read the live server token
+  become: true
+  ansible.builtin.slurp:
+    src: "{{ (k3s_update_token_paths.results | selectattr('stat.exists') | map(attribute='item') | first) }}"
+  register: k3s_update_token_raw
+  delegate_to: "{{ groups[group_name_master | default('master')][0] }}"
+  when: (k3s_update_token_paths.results | selectattr('stat.exists') | list | length) > 0
+
+- name: Resolve the join token
+  ansible.builtin.set_fact:
+    k3s_update_token: >-
+      {{
+        (k3s_update_token_raw.content | b64decode | trim)
+        if (k3s_update_token_paths.results | selectattr('stat.exists') | list | length) > 0
+        else (k3s_token | default(''))
+      }}
+  no_log: true
+
+- name: Refuse to run without a join token
+  ansible.builtin.assert:
+    that: k3s_update_token | length > 0
+    fail_msg: >-
+      No join token was found. /var/lib/rancher/k3s/server/token and node-token
+      were missing on the first master and k3s_token is not set; pass
+      -e k3s_token=... with the live cluster token.
+
+- name: Refuse a k3s_token that differs from the live cluster
+  ansible.builtin.assert:
+    that: k3s_update_token == k3s_token
+    fail_msg: >-
+      k3s_token does not match the token of the live cluster; fix the
+      inventory so both agree, or remove k3s_token and let the playbook read
+      the live token.
+  when:
+    - k3s_token is defined
+    - k3s_token | length > 0
+    - (k3s_update_token_paths.results | selectattr('stat.exists') | list | length) > 0
+
+- name: Resolve the join endpoint
+  ansible.builtin.set_fact:
+    k3s_update_join_endpoint: >-
+      {{
+        (update_cluster_join_endpoint | default(''))
+        or apiserver_endpoint
+        or (k3s_update_live.resources
+            | selectattr('metadata.name', 'eq',
+                         hostvars[groups[group_name_master | default('master')][0]].ansible_facts.hostname)
+            | map(attribute='status.addresses') | first | default([])
+            | selectattr('type', 'eq', 'InternalIP')
+            | map(attribute='address') | first
+            | default(apiserver_endpoint))
+      }}
+
+- name: Refuse a k3s_version mismatch against the live cluster
+  ansible.builtin.assert:
+    that: (k3s_update_live_versions | difference([k3s_version])) | length == 0
+    fail_msg: >-
+      The live cluster runs {{ k3s_update_live_versions | join(', ') }} but the
+      inventory selects k3s_version={{ k3s_version }}. New nodes must install
+      the same version; set k3s_version accordingly or pass
+      -e update_cluster_allow_version_skew=true.
+    quiet: true
+  when: not update_cluster_allow_version_skew | default(false) | bool
+
+- name: Require explicit consent to remove nodes
+  ansible.builtin.assert:
+    that: update_cluster_allow_removal | default(false) | bool
+    fail_msg: >-
+      Stale nodes found: {{ k3s_update_stale_names or 'none' }} (plus re-joins:
+      {{ k3s_update_rejoin_names or 'none' }}). Re-run with
+      -e update_cluster_allow_removal=true to remove them.
+    quiet: true
+  when: (k3s_update_stale_names | length > 0) or (k3s_update_rejoin_names | length > 0)
+
+- name: Require explicit consent to remove control-plane nodes
+  ansible.builtin.assert:
+    that: update_cluster_allow_control_plane_removal | default(false) | bool
+    fail_msg: >-
+      Stale control-plane nodes found:
+      {{ (k3s_update_stale_master_names + (k3s_update_rejoin_names
+         | intersect(k3s_update_inventory_master_names))) | sort | unique | list }}.
+      Re-run with -e update_cluster_allow_control_plane_removal=true.
+    quiet: true
+  when: >-
+    ((k3s_update_stale_master_names | length > 0)
+     or ((k3s_update_rejoin_names | intersect(k3s_update_inventory_master_names)) | length > 0))
+
+- name: Refuse to remove the last control-plane node
+  ansible.builtin.assert:
+    that: >-
+      (k3s_update_live_master_names | length)
+      - (k3s_update_stale_master_names | length)
+      - (k3s_update_rejoin_names | intersect(k3s_update_inventory_master_names) | length)
+      >= 1
+    fail_msg: "This change would leave the cluster without a control-plane node."
+    quiet: true
+  when:
+    - k3s_update_stale_master_names | length > 0
+    - update_cluster_allow_control_plane_removal | default(false) | bool
+
+- name: Refuse to continue with role changes in the inventory
+  ansible.builtin.assert:
+    that: k3s_update_role_changes | length == 0
+    fail_msg: >-
+      These nodes changed role between the inventory and the live cluster:
+      {{ k3s_update_role_changes }}. update_cluster.yml does not convert roles;
+      remove the node manually (drain, delete, reset the host) and add it back
+      in its new group.
+  when: k3s_update_role_changes | length > 0
+
+- name: Report unhealthy inventory nodes that are not re-joined
+  ansible.builtin.debug:
+    msg: >-
+      Unhealthy inventory nodes: {{ k3s_update_unready_inventory_names }}. They
+      are left as-is; pass -e update_cluster_rejoin_unhealthy=true to delete
+      and re-join them, or run reset.yml on them first.
+  when:
+    - k3s_update_unready_inventory_names | length > 0
+    - not update_cluster_rejoin_unhealthy | default(false) | bool
+
+- name: Match the removed hosts against the stale nodes
+  ansible.builtin.set_fact:
+    k3s_update_removed_host_entries: >-
+      {{
+        update_cluster_removed_hosts | default([])
+        | selectattr('name', 'defined')
+        | selectattr('name', 'in', k3s_update_stale_names)
+        | list
+      }}
+
+- name: Report removed_hosts entries that match no stale node
+  ansible.builtin.debug:
+    msg: >-
+      update_cluster_removed_hosts entries ignored (no matching stale node):
+      {{
+        (update_cluster_removed_hosts | default([]) | map(attribute='name') | list)
+        | difference(k3s_update_removed_host_entries | map(attribute='name') | list)
+        | list
+      }}
+  when: >-
+    ((update_cluster_removed_hosts | default([]) | map(attribute='name') | list)
+     | difference(k3s_update_removed_host_entries | map(attribute='name') | list)
+     | length) > 0
+
+- name: Register the removed hosts for decommissioning
+  ansible.builtin.add_host:
+    name: "{{ item.name }}"
+    groups: k3s_removed_hosts
+    ansible_host: "{{ item.ansible_host | default(item.name) }}"
+    ansible_user: >-
+      {{ item.ansible_user
+         | default(hostvars[groups[group_name_master | default('master')][0]].ansible_user | default(omit)) }}
+    ansible_port: "{{ item.ansible_port | default(omit) }}"
+    ansible_ssh_private_key_file: "{{ item.ansible_ssh_private_key_file | default(omit) }}"
+    k3s_update_reboot: "{{ item.reboot | default(true) | bool }}"
+  loop: "{{ k3s_update_removed_host_entries }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+- name: Take an etcd snapshot before changing control-plane nodes
+  become: true
+  ansible.builtin.command:
+    cmd: >-
+      k3s etcd-snapshot save --name
+      update-cluster-{{ lookup('ansible.builtin.pipe', 'date -u +%Y%m%d%H%M%S') }}
+  changed_when: true
+  delegate_to: "{{ groups[group_name_master | default('master')][0] }}"
+  when:
+    - update_cluster_etcd_snapshot | default(true) | bool
+    - (k3s_update_new_master_names | length > 0) or (k3s_update_stale_master_names | length > 0)
+    - not ansible_check_mode
+
+- name: Print the membership plan
+  ansible.builtin.debug:
+    msg:
+      - "Join control plane: {{ k3s_update_new_master_names or 'none' }}"
+      - "Join workers: {{ k3s_update_new_agent_names or 'none' }}"
+      - "Unregister: {{ k3s_update_stale_names or 'none' }}"
+      - "Re-join (unhealthy): {{ k3s_update_rejoin_names or 'none' }}"
+      - "Role changes (manual only): {{ k3s_update_role_changes or 'none' }}"

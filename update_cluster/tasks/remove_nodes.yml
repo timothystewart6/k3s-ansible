@@ -1,0 +1,127 @@
+---
+# Delete the Node objects of nodes that are no longer in the inventory.
+# Stale hosts listed in update_cluster_removed_hosts were already decommissioned
+# (reset + reboot); the rest are unregistered cluster-side only. k3s removes
+# the etcd member of a server through the node finalizer, so this waits for
+# both the Node object and its etcd pod to disappear.
+
+- name: Re-read the live nodes
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Node
+    kubeconfig: "{{ kubeconfig }}"
+  register: k3s_update_nodes_now
+
+- name: Select the stale nodes that still exist
+  ansible.builtin.set_fact:
+    k3s_update_delete_names: >-
+      {{
+        (k3s_update_stale_names | default([]))
+        | select('in', k3s_update_nodes_now.resources | default([]) | map(attribute='metadata.name') | list)
+        | list
+      }}
+
+- name: Unregister the remaining stale nodes one at a time
+  ansible.builtin.block:
+    - name: Detect whether {{ item }} is Ready
+      ansible.builtin.set_fact:
+        k3s_update_node_ready: >-
+          {{
+            (k3s_update_nodes_now.resources
+             | selectattr('metadata.name', 'eq', item)
+             | map(attribute='status.conditions') | first | default([])
+             | selectattr('type', 'eq', 'Ready')
+             | map(attribute='status') | first | default('Unknown')) == 'True'
+          }}
+
+    - name: Drain {{ item }} before removal
+      kubernetes.core.k8s_drain:
+        state: drain
+        name: "{{ item }}"
+        kubeconfig: "{{ kubeconfig }}"
+        delete_options:
+          ignore_daemonsets: true
+          delete_emptydir_data: true
+          wait_timeout: "{{ update_cluster_drain_timeout | default(300) | int }}"
+      when:
+        - not ansible_check_mode
+        - k3s_update_node_ready
+
+    - name: Refuse to remove NotReady {{ item }} without the force flag
+      ansible.builtin.assert:
+        that: update_cluster_force_delete_unready | default(false) | bool
+        fail_msg: >-
+          {{ item }} is not Ready, so draining it would hang. Re-run with
+          -e update_cluster_force_delete_unready=true to delete it anyway.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - not k3s_update_node_ready
+
+    - name: Delete the Node object {{ item }}
+      kubernetes.core.k8s:
+        api_version: v1
+        kind: Node
+        name: "{{ item }}"
+        state: absent
+        kubeconfig: "{{ kubeconfig }}"
+        on_missing_state: noop
+      when: not ansible_check_mode
+
+    - name: Wait for the Node object {{ item }} to disappear
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        name: "{{ item }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: k3s_update_node_gone
+      until: k3s_update_node_gone.resources | default([]) | length == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      fail_msg: >-
+        Node {{ item }} is stuck in deletion (etcd member finalizer). Remove
+        the member on a live master with etcdctl, then delete the node again.
+      when: not ansible_check_mode
+
+    - name: Wait for the etcd member of {{ item }} to disappear
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: kube-system
+        label_selector: component=etcd
+        kubeconfig: "{{ kubeconfig }}"
+      register: k3s_update_etcd_pods
+      until: >-
+        (k3s_update_etcd_pods.resources | default([])
+         | map(attribute='metadata.name') | list
+         | select('eq', 'etcd-' ~ item) | list | length) == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+      fail_msg: >-
+        The etcd member pod of {{ item }} still exists; remove the member on a
+        live master with etcdctl member list / etcdctl member remove.
+      when:
+        - not ansible_check_mode
+        - item in k3s_update_live_master_names | default([])
+  loop: "{{ k3s_update_delete_names }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Print the manual cleanup for nodes that were not reset
+  ansible.builtin.debug:
+    msg: >-
+      {{ item }} was unregistered but k3s may still be installed on the host.
+      Run {{ '/usr/local/bin/k3s-uninstall.sh' if item in (k3s_update_live_master_names | default([]))
+             else '/usr/local/bin/k3s-agent-uninstall.sh' }} there and reboot,
+      otherwise the node can rejoin the cluster.
+  loop: >-
+    {{
+      (k3s_update_stale_names | default([]))
+      | difference((k3s_update_removed_host_entries | default([])) | map(attribute='name') | list)
+      | list
+    }}
+  loop_control:
+    label: "{{ item }}"
+  when: (k3s_update_stale_names | default([]) | length) > 0

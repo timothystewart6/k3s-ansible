@@ -76,6 +76,14 @@ repos:
         language: system
         pass_filenames: false
         files: ^site\.yml$|^\.github/scripts/test-unique-hostname-precheck\.sh$
+      - id: update-cluster-plan-test
+        name: update cluster plan test
+        entry: python3 .github/scripts/test-update-cluster-plan.py
+        language: python
+        additional_dependencies:
+          - PyYAML
+        pass_filenames: false
+        files: ^update_cluster(\.yml|/)|^\.github/scripts/test-update-cluster-plan\.py$|^roles/k3s_server/(defaults/main|tasks/main|templates/k3s\.service\.j2|meta/main)\.yml$ # noqa yaml[line-length]
       - id: disable-swap-test
         name: Disable swap test
         entry: .github/scripts/test-disable-swap.sh

@@ -1,0 +1,42 @@
+---
+# Shared options for update_cluster.yml.
+
+# kubeconfig used to query and change the live cluster (site.yml fetches one).
+kubeconfig: ./kubeconfig
+
+# API endpoint new nodes join through. Empty falls back to apiserver_endpoint,
+# then to the internal IP of the first live master.
+update_cluster_join_endpoint: ""
+
+# Refuse to remove stale nodes unless true.
+update_cluster_allow_removal: false
+
+# Additional gate required to remove a stale control-plane node.
+update_cluster_allow_control_plane_removal: false
+
+# Allow deleting NotReady nodes without draining (eviction would hang).
+update_cluster_force_delete_unready: false
+
+# Seconds to wait for pods to leave a drained node.
+update_cluster_drain_timeout: 300
+
+# Worker join/remove parallelism; masters always join one at a time.
+update_cluster_worker_serial: "100%"
+
+# Take an etcd snapshot on the first master before changing servers.
+update_cluster_etcd_snapshot: true
+
+# Allow k3s_version to differ from the live cluster version.
+update_cluster_allow_version_skew: false
+
+# Delete and re-join an inventory node that is registered but NotReady
+# (for example after a rebuild).
+update_cluster_rejoin_unhealthy: false
+
+# Hosts to fully decommission (reset role + reboot) before their Node objects
+# are deleted. Each entry needs the live node name and SSH access, for example:
+#   update_cluster_removed_hosts:
+#     - name: old-worker
+#       ansible_host: 192.168.30.50
+#       ansible_user: debian
+update_cluster_removed_hosts: []
