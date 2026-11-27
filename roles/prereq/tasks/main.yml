@@ -9,8 +9,12 @@
 # uneven scheduling/latency behavior. This block turns swap off and comments out
 # the swap entries in /etc/fstab so it stays off across reboots. It is idempotent
 # and a no-op when swap is already disabled or swapoff is unavailable.
+# The | bool is required: inventory hostvars (e.g. INI
+# "disable_swap=false") arrive as strings, and a non-boolean `when:` fails under
+# strict conditional evaluation (and a non-empty string is truthy, which would
+# invert the intent).
 - name: Disable swap on all cluster nodes
-  when: disable_swap
+  when: disable_swap | bool
   block:
     - name: Turn off swap now
       ansible.builtin.command: swapoff -a

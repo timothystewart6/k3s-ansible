@@ -160,6 +160,14 @@
     daemon_reload: true
     state: restarted
     enabled: true
+  # A joining server updates the embedded etcd membership while it comes
+  # up (it is added as a learner and then promoted to a voter), and k3s
+  # restarts its own process in-band during such membership changes. The
+  # initial systemd job can then report "the control process exited with
+  # error code" even though the service keeps running and converges, so a
+  # join run must not hard-fail here: the join play gates on the node
+  # being Ready and a voting etcd member, which is the real criterion.
+  failed_when: k3s_server_join_args | default('') == ''
 
 - name: Wait for node-token
   ansible.builtin.wait_for:

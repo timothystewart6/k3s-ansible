@@ -34,10 +34,8 @@
         k3s_update_live_role_map | default({})
         | combine({item.metadata.name:
           'master'
-          if (item.metadata.labels | default({})
-              .get('node-role.kubernetes.io/control-plane')
-              or item.metadata.labels | default({})
-              .get('node-role.kubernetes.io/master'))
+          if ((item.metadata.labels | default({})).get('node-role.kubernetes.io/control-plane')
+              or (item.metadata.labels | default({})).get('node-role.kubernetes.io/master'))
           else 'agent'})
       }}
     k3s_update_unready_live_names: >-
@@ -87,13 +85,21 @@
         | map(attribute='key') | sort | list
       }}
 
-- name: Compute the nodes to join, remove and the role changes
+# A single set_fact templates every value against the pre-task context, so
+# facts set by one task can only be consumed by the following tasks.
+- name: Compute the nodes to join and the stale nodes
   ansible.builtin.set_fact:
     k3s_update_inventory_names: "{{ k3s_update_inventory_master_names + k3s_update_inventory_agent_names }}"
     k3s_update_new_master_names: "{{ k3s_update_inventory_master_names | difference(k3s_update_live_names) | sort }}"
     k3s_update_new_agent_names: >-
       {{ k3s_update_inventory_agent_names | difference(k3s_update_live_names) | sort }}
-    k3s_update_stale_names: "{{ k3s_update_live_names | difference(k3s_update_inventory_names) | sort }}"
+    k3s_update_stale_names: >-
+      {{ k3s_update_live_names
+         | difference(k3s_update_inventory_master_names + k3s_update_inventory_agent_names)
+         | sort }}
+
+- name: Compute the stale masters and the role changes
+  ansible.builtin.set_fact:
     k3s_update_stale_master_names: >-
       {{ k3s_update_stale_names | intersect(k3s_update_live_master_names) | sort }}
     k3s_update_role_changes: >-
@@ -108,8 +114,12 @@
   ansible.builtin.set_fact:
     k3s_update_unready_inventory_names: >-
       {{ (k3s_update_unready_live_names | default([])) | intersect(k3s_update_inventory_names) | sort }}
+    # Inlined (not k3s_update_unready_inventory_names) because set_fact values
+    # cannot reference other facts from the same task.
     k3s_update_rejoin_names: >-
-      {{ k3s_update_unready_inventory_names if (update_cluster_rejoin_unhealthy | default(false) | bool) else [] }}
+      {{ ((k3s_update_unready_live_names | default([]))
+          | intersect(k3s_update_inventory_names) | sort)
+         if (update_cluster_rejoin_unhealthy | default(false) | bool) else [] }}
 
 - name: Delete the Node objects of unhealthy nodes that will be re-joined
   kubernetes.core.k8s:
@@ -208,6 +218,11 @@
   register: k3s_update_token_paths
   delegate_to: "{{ groups[group_name_master | default('master')][0] }}"
   failed_when: false
+  vars:
+    # This play runs with connection: local; a delegated become task would
+    # otherwise run sudo on the control machine. Force the SSH connection so
+    # privilege escalation happens on the master itself.
+    ansible_connection: ssh
 
 - name: Read the live server token
   become: true
@@ -216,6 +231,9 @@
   register: k3s_update_token_raw
   delegate_to: "{{ groups[group_name_master | default('master')][0] }}"
   when: (k3s_update_token_paths.results | selectattr('stat.exists') | list | length) > 0
+  no_log: true
+  vars:
+    ansible_connection: ssh
 
 - name: Resolve the join token
   ansible.builtin.set_fact:
@@ -380,6 +398,8 @@
     - update_cluster_etcd_snapshot | default(true) | bool
     - (k3s_update_new_master_names | length > 0) or (k3s_update_stale_master_names | length > 0)
     - not ansible_check_mode
+  vars:
+    ansible_connection: ssh
 
 - name: Print the membership plan
   ansible.builtin.debug:
