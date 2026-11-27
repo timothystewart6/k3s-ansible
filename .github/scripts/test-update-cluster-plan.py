@@ -10,8 +10,10 @@ Without a live cluster this test keeps the plan's contract in sync:
 - the playbook plays, targets and serialisation are stable;
 - the preflight (update_cluster/tasks/diff.yml) keeps its safety gates
   (removal consent, control-plane consent, version skew, token, quorum);
-- the removal tasks (update_cluster/tasks/remove_nodes.yml) keep draining
-  with the safe options and waiting for the etcd member to disappear;
+- the removal tasks (remove_nodes.yml drives remove_one_node.yml per node)
+  keep draining with the safe options and waiting for the Node object to
+  disappear (k3s removes the etcd member through the Node finalizer;
+  embedded etcd has no pods to wait for);
 - the set math that splits the diff into new/stale/role-change lists
   behaves as documented for representative inventories;
 - k3s_server keeps its join-mode hook (k3s_server_join_args).
@@ -27,6 +29,7 @@ import yaml
 PLAYBOOK = os.path.join("update_cluster.yml")
 DIFF_TASKS = os.path.join("update_cluster", "tasks", "diff.yml")
 REMOVE_TASKS = os.path.join("update_cluster", "tasks", "remove_nodes.yml")
+REMOVE_ONE_TASKS = os.path.join("update_cluster", "tasks", "remove_one_node.yml")
 SERVER_TEMPLATE = os.path.join(
     "roles", "k3s_server", "templates", "k3s.service.j2"
 )
@@ -105,17 +108,40 @@ def test_preflight_gates():
 
 
 def test_removal_tasks():
-    text = yaml.dump(load_yaml(REMOVE_TASKS))
+    # remove_nodes.yml drives the per-node sequence from remove_one_node.yml
+    # (a block cannot carry the loop in ansible-core 2.19) and prints the
+    # manual cleanup steps.
+    remove_text = yaml.dump(load_yaml(REMOVE_TASKS))
+    for needle in (
+        "ansible.builtin.include_tasks",
+        "remove_one_node.yml",
+        "k3s_update_delete_names",
+        "k3s-uninstall.sh",
+    ):
+        if needle not in remove_text:
+            fail("update_cluster/tasks/remove_nodes.yml no longer references {0!r}".format(needle))
+
+    # The per-node sequence keeps the safe drain options, the force-flag
+    # guard, and waits for the Node object to disappear — k3s removes the
+    # etcd member of a server through the Node finalizer, so that wait is
+    # the authoritative gate.
+    remove_one_text = yaml.dump(load_yaml(REMOVE_ONE_TASKS))
     for needle in (
         "kubernetes.core.k8s_drain",
         "ignore_daemonsets",
         "delete_emptydir_data",
         "update_cluster_force_delete_unready",
-        "component=etcd",
-        "k3s-uninstall.sh",
+        "kubernetes.core.k8s",
+        "k3s_update_node_gone",
     ):
-        if needle not in text:
-            fail("update_cluster/tasks/remove_nodes.yml no longer references {0!r}".format(needle))
+        if needle not in remove_one_text:
+            fail("update_cluster/tasks/remove_one_node.yml no longer references {0!r}".format(needle))
+
+    # k3s runs embedded etcd in-process: there are no etcd pods, so the
+    # removal path must not wait for one.
+    if "component=etcd" in remove_text or "component=etcd" in remove_one_text:
+        fail("the removal path waits for an etcd pod again; the Node object "
+             "disappearing is the authoritative gate")
 
 
 def reconcile(live, inventory_masters, inventory_agents):
@@ -182,7 +208,7 @@ def test_k3s_server_join_mode():
 def main():
     root = repo_root()
     os.chdir(root)
-    for path in (PLAYBOOK, DIFF_TASKS, REMOVE_TASKS):
+    for path in (PLAYBOOK, DIFF_TASKS, REMOVE_TASKS, REMOVE_ONE_TASKS):
         if not os.path.exists(path):
             fail("missing file: {0}".format(path))
     test_playbook_structure()
