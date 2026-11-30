@@ -165,7 +165,10 @@ Notes:
 - A stale host that still runs k3s can rejoin after a reboot. List it in
   `update_cluster_removed_hosts` to have the playbook reset and reboot it
   before deleting its Node object; otherwise the playbook prints the exact
-  uninstall command to run on the host.
+  uninstall command to run on the host. On the command line, pass it as a
+  full JSON object (`-e '{"update_cluster_removed_hosts": [...]}'`) or via
+  `-e @file.json`; the short `-e update_cluster_removed_hosts=[{...}]` form
+  is not parsed as structured data by ansible.
 - Nodes that changed role between the inventory and the cluster are reported
   and must be handled manually (drain, delete, reset, add back in the new
   group).

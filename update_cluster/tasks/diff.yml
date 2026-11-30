@@ -128,7 +128,6 @@
     name: "{{ item }}"
     state: absent
     kubeconfig: "{{ kubeconfig }}"
-    on_missing_state: noop
   loop: "{{ k3s_update_rejoin_names }}"
   loop_control:
     label: "{{ item }}"
@@ -346,6 +345,26 @@
   when:
     - k3s_update_unready_inventory_names | length > 0
     - not update_cluster_rejoin_unhealthy | default(false) | bool
+
+# Entries must be mappings with a 'name' key; selectattr counts the ones
+# that have it, and the lengths must match. (Generator expressions do not
+# parse in the assert expression of this ansible-core.)
+- name: Refuse a malformed update_cluster_removed_hosts
+  ansible.builtin.assert:
+    that: >-
+      (update_cluster_removed_hosts | default([])) is sequence
+      and (update_cluster_removed_hosts | default([])) is not string
+      and ((update_cluster_removed_hosts | default([]))
+           | selectattr('name', 'defined') | list | length)
+      == ((update_cluster_removed_hosts | default([])) | list | length)
+    fail_msg: >-
+      update_cluster_removed_hosts must be a list of mappings with a
+      'name' key (optionally ansible_host, ansible_user, ansible_port,
+      ansible_ssh_private_key_file, reboot). On the command line, the
+      short form -e update_cluster_removed_hosts=[{...}] is not parsed
+      as structured data by ansible; pass it as a full JSON object, for
+      example -e '{"update_cluster_removed_hosts": [{"name":
+      "old-worker"}]}', or use -e @file.json.
 
 - name: Match the removed hosts against the stale nodes
   ansible.builtin.set_fact:

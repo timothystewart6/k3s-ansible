@@ -48,27 +48,39 @@
     - not k3s_update_node_ready
 
 - name: Delete the Node object {{ item }}
+  # state: absent is a no-op (changed=false) when the node is already gone.
   kubernetes.core.k8s:
     api_version: v1
     kind: Node
     name: "{{ item }}"
     state: absent
     kubeconfig: "{{ kubeconfig }}"
-    on_missing_state: noop
   when: not ansible_check_mode
 
-- name: "Wait for the Node object to disappear: {{ item }}"
-  kubernetes.core.k8s_info:
-    api_version: v1
-    kind: Node
-    name: "{{ item }}"
-    kubeconfig: "{{ kubeconfig }}"
-  register: k3s_update_node_gone
-  until: k3s_update_node_gone.resources | default([]) | length == 0
-  retries: 12
-  delay: 5
-  changed_when: false
-  fail_msg: >-
-    Node {{ item }} is stuck in deletion (etcd member finalizer). Remove
-    the member on a live master with etcdctl, then delete the node again.
-  when: not ansible_check_mode
+# A wait with a custom failure message: an exhausted `until` fails the task,
+# so the rescue reports what to do. (`fail_msg` does not exist on module
+# tasks, and `failed_when: false` would defeat the `until` loop, which
+# retries on task failure.)
+- name: "Wait for the Node object to disappear"
+  block:
+    - name: "Wait for the Node object to disappear: {{ item }}"
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        name: "{{ item }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: k3s_update_node_gone
+      until: k3s_update_node_gone.resources | default([]) | length == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      when: not ansible_check_mode
+  rescue:
+    - name: "Report the stuck Node object: {{ item }}"
+      ansible.builtin.fail:
+        msg: >-
+          Node {{ item }} did not disappear within the wait window. If it is
+          a control-plane node, its etcd member finalizer
+          (wrangler.cattle.io/managed-etcd-controller) may be blocking
+          deletion: remove the member on a live master with etcdctl, then
+          re-run the playbook.
