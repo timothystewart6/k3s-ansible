@@ -1,0 +1,86 @@
+---
+# Unregister one stale node. Included per node from remove_nodes.yml via
+# include_tasks + loop, where the loop variable `item` is the node name.
+# The whole sequence must complete for one node before the next starts (the
+# k3s_update_node_ready fact is shared per host), so this cannot be a
+# per-task loop in remove_nodes.yml; a block with a loop is also rejected
+# at parse time by ansible-core 2.19.
+#
+# For a server node the etcd member is removed by k3s' managed etcd
+# controller through the Node finalizer (wrangler.cattle.io/managed-etcd-
+# controller): the Node object disappears only after the member is gone, so
+# waiting for the Node object is the authoritative gate. k3s runs embedded
+# etcd in-process — there are no etcd pods to wait for.
+
+- name: Detect the Ready state of {{ item }}
+  ansible.builtin.set_fact:
+    k3s_update_node_ready: >-
+      {{
+        (k3s_update_nodes_now.resources
+         | selectattr('metadata.name', 'eq', item)
+         | map(attribute='status.conditions') | first | default([])
+         | selectattr('type', 'eq', 'Ready')
+         | map(attribute='status') | first | default('Unknown')) == 'True'
+      }}
+
+- name: Drain the node before removing {{ item }}
+  kubernetes.core.k8s_drain:
+    state: drain
+    name: "{{ item }}"
+    kubeconfig: "{{ kubeconfig }}"
+    delete_options:
+      ignore_daemonsets: true
+      delete_emptydir_data: true
+      wait_timeout: "{{ update_cluster_drain_timeout | default(300) | int }}"
+  when:
+    - not ansible_check_mode
+    - k3s_update_node_ready
+
+- name: "Refuse to remove a NotReady node without the force flag: {{ item }}"
+  ansible.builtin.assert:
+    that: update_cluster_force_delete_unready | default(false) | bool
+    fail_msg: >-
+      {{ item }} is not Ready, so draining it would hang. Re-run with
+      -e update_cluster_force_delete_unready=true to delete it anyway.
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - not k3s_update_node_ready
+
+- name: Delete the Node object {{ item }}
+  # state: absent is a no-op (changed=false) when the node is already gone.
+  kubernetes.core.k8s:
+    api_version: v1
+    kind: Node
+    name: "{{ item }}"
+    state: absent
+    kubeconfig: "{{ kubeconfig }}"
+  when: not ansible_check_mode
+
+# A wait with a custom failure message: an exhausted `until` fails the task,
+# so the rescue reports what to do. (`fail_msg` does not exist on module
+# tasks, and `failed_when: false` would defeat the `until` loop, which
+# retries on task failure.)
+- name: "Wait for the Node object to disappear"
+  block:
+    - name: "Wait for the Node object to disappear: {{ item }}"
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        name: "{{ item }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: k3s_update_node_gone
+      until: k3s_update_node_gone.resources | default([]) | length == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      when: not ansible_check_mode
+  rescue:
+    - name: "Report the stuck Node object: {{ item }}"
+      ansible.builtin.fail:
+        msg: >-
+          Node {{ item }} did not disappear within the wait window. If it is
+          a control-plane node, its etcd member finalizer
+          (wrangler.cattle.io/managed-etcd-controller) may be blocking
+          deletion: remove the member on a live master with etcdctl, then
+          re-run the playbook.

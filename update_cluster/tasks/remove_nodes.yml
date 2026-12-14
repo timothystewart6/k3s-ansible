@@ -1,0 +1,49 @@
+---
+# Delete the Node objects of nodes that are no longer in the inventory.
+# Stale hosts listed in update_cluster_removed_hosts were already decommissioned
+# (reset + reboot); the rest are unregistered cluster-side only. k3s removes
+# the etcd member of a server through the node finalizer, so waiting for the
+# Node object to disappear is the authoritative gate — k3s runs embedded etcd
+# in-process and there are no etcd pods to wait for.
+
+- name: Re-read the live nodes
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Node
+    kubeconfig: "{{ kubeconfig }}"
+  register: k3s_update_nodes_now
+
+- name: Select the stale nodes that still exist
+  ansible.builtin.set_fact:
+    k3s_update_delete_names: >-
+      {{
+        (k3s_update_stale_names | default([]))
+        | select('in', k3s_update_nodes_now.resources | default([]) | map(attribute='metadata.name') | list)
+        | list
+      }}
+
+- name: Unregister the remaining stale nodes one at a time
+  # The per-node steps live in an included file: a block cannot carry the
+  # loop (ansible-core 2.19 rejects a loop on a block at parse time), and
+  # the whole sequence must complete for one node before the next starts.
+  ansible.builtin.include_tasks: update_cluster/tasks/remove_one_node.yml
+  loop: "{{ k3s_update_delete_names }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Print the manual cleanup for nodes that were not reset
+  ansible.builtin.debug:
+    msg: >-
+      {{ item }} was unregistered but k3s may still be installed on the host.
+      Run {{ '/usr/local/bin/k3s-uninstall.sh' if item in (k3s_update_live_master_names | default([]))
+             else '/usr/local/bin/k3s-agent-uninstall.sh' }} there and reboot,
+      otherwise the node can rejoin the cluster.
+  loop: >-
+    {{
+      (k3s_update_stale_names | default([]))
+      | difference((k3s_update_removed_host_entries | default([])) | map(attribute='name') | list)
+      | list
+    }}
+  loop_control:
+    label: "{{ item }}"
+  when: (k3s_update_stale_names | default([]) | length) > 0

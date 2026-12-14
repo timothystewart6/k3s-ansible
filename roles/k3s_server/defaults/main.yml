@@ -1,6 +1,10 @@
 ---
 extra_server_args: ""
 
+# Non-empty when joining a server to an existing cluster (update_cluster.yml):
+# e.g. "--server https://<ip>:6443 --token <token>". Empty on fresh installs.
+k3s_server_join_args: ""
+
 k3s_kubectl_binary: k3s kubectl
 
 group_name_master: master

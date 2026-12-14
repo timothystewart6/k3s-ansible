@@ -1,0 +1,308 @@
+---
+# Reconcile the k3s cluster with the Ansible inventory:
+#   - join inventory nodes that are not registered yet (control plane from the
+#     master group, workers from the node group);
+#   - gracefully unregister registered nodes that are no longer in the
+#     inventory (drain, decommission the host, delete the Node object).
+# Existing nodes are not reconfigured; use site.yml for that.
+#
+#   ansible-playbook update_cluster.yml -i inventory/my-cluster/hosts.ini --check
+#   ansible-playbook update_cluster.yml -i inventory/my-cluster/hosts.ini \
+#     -e update_cluster_allow_removal=true
+#
+# Note on --check: the preview computes and prints the full membership plan
+# and passes every preflight gate, then stops inside the k3s_server role:
+# the service unit is only previewed in check mode, so systemd cannot
+# (re)start the service and the node-registration waits are skipped. A
+# check-mode run never mutates a remote host.
+
+- name: Collect facts from the inventory nodes
+  hosts: k3s_cluster
+  gather_facts: true
+  # Play-level var: task-level vars are not visible when assert/fail 'msg'
+  # is finalized, so the duplicate-hostname message would fail to template.
+  vars:
+    cluster_hostnames: >-
+      {{
+        groups['k3s_cluster']
+        | map('extract', hostvars, ['ansible_facts', 'hostname'])
+        | list
+      }}
+  tasks:
+    - name: Verify all cluster nodes have unique hostnames
+      ansible.builtin.assert:
+        that: (cluster_hostnames | unique | length) == (cluster_hostnames | length)
+        msg: >-
+          k3s nodes must have unique hostnames. Found a duplicate in:
+          {{ cluster_hostnames | unique }}. Each node registers in the cluster
+          keyed by its hostname, so matching hostnames prevent nodes from joining.
+      run_once: true
+      when: "'k3s_cluster' in groups"
+
+- name: Diff inventory against the live cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - update_cluster/vars/main.yml
+  tasks:
+    - name: Compute the membership diff and safety plan
+      ansible.builtin.include_tasks: update_cluster/tasks/diff.yml
+
+- name: Prepare new cluster nodes
+  hosts: k3s_new_master:k3s_new_agent
+  gather_facts: true
+  environment: "{{ proxy_env | default({}) }}"
+  vars_files:
+    - update_cluster/vars/main.yml
+  roles:
+    - role: lxc
+      become: true
+      when: proxmox_lxc_configure | default(false)
+    - role: prereq
+      become: true
+    - role: download
+      become: true
+    - role: raspberrypi
+      become: true
+    - role: k3s_custom_registries
+      become: true
+      when: custom_registries | default(false)
+
+# While a new master joins, the embedded etcd quorum grows: k3s adds the
+# server as a learner and promotes it to a voter asynchronously. On a
+# single-member cluster that transition can briefly stall the API and cause
+# the existing masters' k3s process to restart; that blip is expected and the
+# waits below give it time. The preflight takes a fresh etcd snapshot before
+# the join so the cluster can be rolled back if the transition goes wrong.
+# The k3s_server role tolerates the joining server's initial start failure
+# for this reason (k3s restarts in-band during the membership change); the
+# waits below are the real gate.
+- name: Join new control-plane nodes one at a time
+  hosts: k3s_new_master
+  gather_facts: true
+  serial: 1
+  environment: "{{ proxy_env | default({}) }}"
+  vars_files:
+    - update_cluster/vars/main.yml
+  roles:
+    - role: k3s_server
+      become: true
+      vars:
+        k3s_server_join_args: >-
+          --server https://{{ hostvars['localhost'].k3s_update_join_endpoint | ansible.utils.ipwrap }}:6443
+          --token {{ hostvars['localhost'].k3s_update_token }}
+  tasks:
+    - name: Wait until the node is registered and Ready for {{ inventory_hostname }}
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        name: "{{ ansible_facts.hostname }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: k3s_update_joined_node
+      until: >-
+        k3s_update_joined_node.resources | length > 0
+        and k3s_update_joined_node.resources[0].status.conditions
+        | selectattr('type', 'eq', 'Ready')
+        | selectattr('status', 'eq', 'True') | list | length > 0
+      # Five minutes: a new master pulls its base images, and the API can
+      # stall briefly while the embedded etcd quorum grows (see play note).
+      retries: 60
+      delay: 5
+      changed_when: false
+      delegate_to: localhost
+      when: not ansible_check_mode
+
+    - name: Wait until the new master is a voting etcd member for {{ inventory_hostname }}
+      # k3s joins servers as etcd learners and promotes them asynchronously;
+      # the node reports Ready while it is still a learner. Gate on
+      # EtcdIsVoter so the playbook cannot report success before the new
+      # master counts toward quorum. Clusters without an embedded etcd never
+      # expose the condition, so the wait passes immediately there.
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        name: "{{ ansible_facts.hostname }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: k3s_update_joined_node_etcd
+      until: >-
+        k3s_update_joined_node_etcd.resources | length > 0
+        and (k3s_update_joined_node_etcd.resources[0].status.conditions
+             | selectattr('type', 'eq', 'EtcdIsVoter') | list | length == 0
+             or k3s_update_joined_node_etcd.resources[0].status.conditions
+             | selectattr('type', 'eq', 'EtcdIsVoter')
+             | selectattr('status', 'eq', 'True') | list | length > 0)
+      retries: 60
+      delay: 5
+      changed_when: false
+      delegate_to: localhost
+      when: not ansible_check_mode
+
+- name: Join new worker nodes
+  hosts: k3s_new_agent
+  gather_facts: true
+  serial: "{{ update_cluster_worker_serial }}"
+  environment: "{{ proxy_env | default({}) }}"
+  vars_files:
+    - update_cluster/vars/main.yml
+  roles:
+    - role: k3s_agent
+      become: true
+      vars:
+        k3s_token: "{{ hostvars['localhost'].k3s_update_token }}"
+  tasks:
+    - name: Wait until the node is registered and Ready for {{ inventory_hostname }}
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        name: "{{ ansible_facts.hostname }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: k3s_update_joined_node
+      until: >-
+        k3s_update_joined_node.resources | length > 0
+        and k3s_update_joined_node.resources[0].status.conditions
+        | selectattr('type', 'eq', 'Ready')
+        | selectattr('status', 'eq', 'True') | list | length > 0
+      retries: 30
+      delay: 5
+      changed_when: false
+      delegate_to: localhost
+      when: not ansible_check_mode
+
+- name: Decommission removed hosts before deleting their Node objects
+  hosts: k3s_removed_hosts
+  gather_facts: true
+  ignore_unreachable: true
+  serial: 1
+  vars_files:
+    - update_cluster/vars/main.yml
+  tasks:
+    - name: Check reachability of the removed host {{ inventory_hostname }}
+      ansible.builtin.ping:
+        data: k3s-update
+      register: k3s_update_host_reachable
+      failed_when: false
+
+    - name: Skip the reset of the unreachable host {{ inventory_hostname }}
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} is unreachable; its Node object will be
+          deleted without a host-side reset. Run the k3s uninstall script on
+          the host manually so it cannot rejoin the cluster.
+      when: k3s_update_host_reachable.failed | default(false)
+
+    - name: Stop scheduling new workloads on {{ inventory_hostname }}
+      kubernetes.core.k8s_drain:
+        state: cordon
+        name: "{{ inventory_hostname }}"
+        kubeconfig: "{{ kubeconfig }}"
+      delegate_to: localhost
+      when: not k3s_update_host_reachable.failed | default(false)
+
+    - name: Remove k3s from the host {{ inventory_hostname }}
+      ansible.builtin.include_role:
+        name: reset
+        apply:
+          become: true
+      when: not k3s_update_host_reachable.failed | default(false)
+
+    - name: Reboot the decommissioned host
+      become: true
+      ansible.builtin.reboot:
+        reboot_command: "{{ custom_reboot_command | default(omit) }}"
+        reboot_timeout: 3600
+        test_command: whoami
+      when:
+        - not k3s_update_host_reachable.failed | default(false)
+        - k3s_update_reboot | default(true) | bool
+
+- name: Delete the Node objects of removed nodes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - update_cluster/vars/main.yml
+  tasks:
+    - name: Unregister stale nodes from the cluster
+      ansible.builtin.include_tasks: update_cluster/tasks/remove_nodes.yml
+
+- name: Verify the cluster matches the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - update_cluster/vars/main.yml
+  tasks:
+    - name: Verify cluster membership after the update
+      when: not ansible_check_mode
+      block:
+        - name: Re-read the live nodes
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Node
+            kubeconfig: "{{ kubeconfig }}"
+          register: k3s_update_final_nodes
+
+        - name: Check that the live nodes match the inventory
+          ansible.builtin.assert:
+            that:
+              - >-
+                (k3s_update_final_nodes.resources
+                 | map(attribute='metadata.name') | list
+                 | difference(hostvars['localhost'].k3s_update_inventory_names)) | length == 0
+              - >-
+                (hostvars['localhost'].k3s_update_inventory_names
+                 | difference(k3s_update_final_nodes.resources
+                              | map(attribute='metadata.name') | list)) | length == 0
+            fail_msg: >-
+              The cluster no longer matches the inventory. Re-run
+              ansible-playbook update_cluster.yml --check to inspect the diff.
+
+        - name: Collect the not-ready nodes
+          ansible.builtin.set_fact:
+            k3s_update_final_unready: >-
+              {{
+                (k3s_update_final_unready | default([]))
+                + ([item.metadata.name]
+                   if (item.status.conditions | default([])
+                       | selectattr('type', 'eq', 'Ready')
+                       | map(attribute='status') | first | default('Unknown')) != 'True'
+                   else [])
+              }}
+          loop: "{{ k3s_update_final_nodes.resources | default([]) }}"
+          loop_control:
+            label: "{{ item.metadata.name | default('?') }}"
+
+        - name: Warn about nodes that are not Ready
+          ansible.builtin.debug:
+            msg: "These nodes are registered but not Ready: {{ k3s_update_final_unready }}."
+          when: k3s_update_final_unready | length > 0
+
+        # k3s runs its embedded etcd in-process: there are no etcd pods. An
+        # orphaned member instead shows up as a node that still carries the
+        # etcd role label k3s sets on its servers.
+        - name: Collect the live nodes that still carry the etcd role label
+          ansible.builtin.set_fact:
+            k3s_update_final_etcd_nodes: >-
+              {{
+                (k3s_update_final_etcd_nodes | default([]))
+                + ([item.metadata.name]
+                   if 'node-role.kubernetes.io/etcd' in (item.metadata.labels | default({}))
+                   else [])
+              }}
+          loop: "{{ k3s_update_final_nodes.resources | default([]) }}"
+          loop_control:
+            label: "{{ item.metadata.name | default('?') }}"
+
+        - name: Fail on orphaned etcd members
+          ansible.builtin.assert:
+            that: >-
+              (k3s_update_final_etcd_nodes
+               | difference(hostvars['localhost'].k3s_update_inventory_master_names)) | length == 0
+            fail_msg: >-
+              Registered nodes carry the etcd role label although they are not
+              in the inventory master group:
+              {{ k3s_update_final_etcd_nodes
+                 | difference(hostvars['localhost'].k3s_update_inventory_master_names) }}.
+              Delete the stale Node objects on a live master so the managed
+              etcd controller removes the members, then re-run this playbook.

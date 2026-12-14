@@ -36,6 +36,15 @@ argument_specs:
         default: false
         type: bool
 
+      k3s_server_join_args:
+        description:
+          - Join arguments appended to the k3s server ExecStart when joining an
+            existing cluster, for example
+            "--server https://<ip>:6443 --token <token>".
+          - Empty on fresh installs, where the transient k3s-init bootstrap runs
+            instead. Set by update_cluster.yml.
+        default: ""
+
       kube_vip_arp:
         description: Enables kube-vip ARP broadcasts
         default: true

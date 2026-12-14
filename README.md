@@ -130,6 +130,49 @@ ansible-playbook reboot.yml -i inventory/my-cluster/hosts.ini \
   --extra-vars 'concurrent_reboots=2 wait_seconds_after_reboot=30'
 ```
 
+### ♻️ Update cluster membership
+
+`update_cluster.yml` reconciles the cluster with the inventory: it joins
+inventory nodes that are not registered yet (control plane nodes from the
+`master` group, workers from the `node` group) and gracefully unregisters
+registered nodes that are no longer in the inventory. Existing nodes are not
+reconfigured; use `site.yml` for that.
+
+```bash
+# preview the planned joins and removals (no changes)
+ansible-playbook update_cluster.yml -i inventory/my-cluster/hosts.ini --check
+
+# join new nodes only (no removal)
+ansible-playbook update_cluster.yml -i inventory/my-cluster/hosts.ini
+
+# join new nodes and remove stale ones
+ansible-playbook update_cluster.yml -i inventory/my-cluster/hosts.ini \
+  -e update_cluster_allow_removal=true
+```
+
+Notes:
+
+- The cluster is reached through `kubeconfig` (default `./kubeconfig`, fetched
+  by `site.yml`); override with `-e kubeconfig=/absolute/path`.
+- The join token is read from a live master. `k3s_token` is only a fallback and
+  is validated against the live token when both are present.
+- New nodes install `k3s_version`, which must match the live cluster version
+  (escape with `-e update_cluster_allow_version_skew=true`).
+- Removing a control-plane node requires
+  `-e update_cluster_allow_control_plane_removal=true` and never leaves the
+  cluster without a master. An etcd snapshot is taken first.
+- Removing a NotReady node requires `-e update_cluster_force_delete_unready=true`.
+- A stale host that still runs k3s can rejoin after a reboot. List it in
+  `update_cluster_removed_hosts` to have the playbook reset and reboot it
+  before deleting its Node object; otherwise the playbook prints the exact
+  uninstall command to run on the host. On the command line, pass it as a
+  full JSON object (`-e '{"update_cluster_removed_hosts": [...]}'`) or via
+  `-e @file.json`; the short `-e update_cluster_removed_hosts=[{...}]` form
+  is not parsed as structured data by ansible.
+- Nodes that changed role between the inventory and the cluster are reported
+  and must be handled manually (drain, delete, reset, add back in the new
+  group).
+
 ## 🔁 Upgrading an existing cluster
 
 These version variables select the components used for a **fresh** installation.
@@ -230,6 +273,18 @@ See the commands [here](https://technotim.com/posts/k3s-etcd-ansible/#testing-yo
 | `k3s_server` | `metal_lb_type` | string | `native` | Not required | Use FRR mode or native. Valid values are `frr` and `native` |
 | `k3s_server` | `retry_count` | int | `20` | Not required | Amount of retries when verifying that nodes joined |
 | `k3s_server` | `server_init_args` | string | ❌ | Not required | Arguments for server nodes |
+| `k3s_server` | `k3s_server_join_args` | string | `""` | Not required | Join arguments (`--server … --token …`) used when joining a server to an existing cluster. Set by `update_cluster.yml`; empty on fresh installs. |
+| `update_cluster.yml` | `kubeconfig` | string | `./kubeconfig` | Required | Path to the kubeconfig used to query and change the live cluster |
+| `update_cluster.yml` | `update_cluster_join_endpoint` | string | `""` | Not required | API endpoint new nodes join through. Defaults to `apiserver_endpoint`, then the first live master's internal IP |
+| `update_cluster.yml` | `update_cluster_allow_removal` | bool | `false` | Required to remove nodes | Consent to delete the Node objects of nodes that are no longer in the inventory |
+| `update_cluster.yml` | `update_cluster_allow_control_plane_removal` | bool | `false` | Required to remove servers | Additional consent to remove stale control-plane nodes |
+| `update_cluster.yml` | `update_cluster_force_delete_unready` | bool | `false` | Not required | Delete NotReady nodes without draining (eviction would hang) |
+| `update_cluster.yml` | `update_cluster_drain_timeout` | int | `300` | Not required | Seconds to wait for pods to leave a drained node |
+| `update_cluster.yml` | `update_cluster_worker_serial` | string | `"100%"` | Not required | Worker join/remove parallelism (masters always join one at a time) |
+| `update_cluster.yml` | `update_cluster_etcd_snapshot` | bool | `true` | Not required | Take an etcd snapshot on the first master before changing servers |
+| `update_cluster.yml` | `update_cluster_allow_version_skew` | bool | `false` | Not required | Allow `k3s_version` to differ from the live cluster version |
+| `update_cluster.yml` | `update_cluster_rejoin_unhealthy` | bool | `false` | Not required | Delete and re-join inventory nodes that are registered but NotReady |
+| `update_cluster.yml` | `update_cluster_removed_hosts` | list | `[]` | Not required | Stale hosts to reset and reboot over SSH before their Node objects are deleted (`name`, `ansible_host`, optional `ansible_user`/`ansible_port`/`ansible_ssh_private_key_file`/`reboot`) |
 | `k3s_server_post` | `bpf_lb_algorithm` | string | `maglev` | Not required | BPF lb algorithm |
 | `k3s_server_post` | `bpf_lb_mode` | string | `hybrid` | Not required | BPF lb mode |
 | `k3s_server_post` | `calico_blocksize` | int | `26` | Not required | IP pool block size |

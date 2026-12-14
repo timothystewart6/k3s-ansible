@@ -42,7 +42,9 @@
 
 - name: Initialize and verify the K3s control plane
   any_errors_fatal: true
-  when: not ansible_check_mode
+  # Skipped when joining a server to an existing cluster: the service template
+  # already carries --server/--token, so no transient k3s-init bootstrap is run.
+  when: not ansible_check_mode and k3s_server_join_args | default('') == ''
   block:
     - name: Materialize per-host server initialization arguments
       ansible.builtin.set_fact:
@@ -144,6 +146,7 @@
 
 - name: Copy K3s service file
   register: k3s_service
+  no_log: "{{ k3s_server_join_args | default('') != '' }}"
   ansible.builtin.template:
     src: k3s.service.j2
     dest: "{{ systemd_dir }}/k3s.service"
@@ -157,6 +160,14 @@
     daemon_reload: true
     state: restarted
     enabled: true
+  # A joining server updates the embedded etcd membership while it comes
+  # up (it is added as a learner and then promoted to a voter), and k3s
+  # restarts its own process in-band during such membership changes. The
+  # initial systemd job can then report "the control process exited with
+  # error code" even though the service keeps running and converges, so a
+  # join run must not hard-fail here: the join play gates on the node
+  # being Ready and a voting etcd member, which is the real criterion.
+  failed_when: k3s_server_join_args | default('') == ''
 
 - name: Wait for node-token
   ansible.builtin.wait_for:
@@ -229,24 +240,29 @@
     state: link
   when: k3s_create_crictl_symlink | default(true) | bool
 
+# Only for fresh bootstrap: on a joining server the manifests are applied by the
+# running cluster and must be left in place, so skip the whole cleanup.
 - name: Get contents of manifests folder
   ansible.builtin.find:
     paths: /var/lib/rancher/k3s/server/manifests
     file_type: file
   register: k3s_server_manifests
+  when: k3s_server_join_args | default('') == ''
 
 - name: Get sub dirs of manifests folder
   ansible.builtin.find:
     paths: /var/lib/rancher/k3s/server/manifests
     file_type: directory
   register: k3s_server_manifests_directories
+  when: k3s_server_join_args | default('') == ''
 
 - name: Remove manifests and folders that are only needed for bootstrapping cluster so k3s doesn't auto apply on start
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: absent
   with_items:
-    - "{{ k3s_server_manifests.files }}"
-    - "{{ k3s_server_manifests_directories.files }}"
+    - "{{ k3s_server_manifests.files | default([]) }}"
+    - "{{ k3s_server_manifests_directories.files | default([]) }}"
   loop_control:
     label: "{{ item.path }}"
+  when: k3s_server_join_args | default('') == ''

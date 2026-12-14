@@ -13,6 +13,9 @@ The main entry points are:
 - `site.yml`: provision or update a cluster.
 - `reset.yml`: remove k3s from a cluster.
 - `reboot.yml`: reboot cluster nodes.
+- `update_cluster.yml`: reconcile cluster membership with the inventory (join new nodes, unregister stale nodes).
+  It reuses the existing roles; `k3s_server` runs in join mode via `k3s_server_join_args` when joining a server to an
+  existing cluster.
 - `inventory/sample/`: example inventory and variables.
 - `roles/`: reusable Ansible roles used by the playbooks.
 - `molecule/`: integration scenarios run by CI.
@@ -101,6 +104,7 @@ For playbook or role changes, also run syntax checks with a non-sensitive invent
 ```bash
 ansible-playbook site.yml --syntax-check -i inventory/sample/hosts.ini
 ansible-playbook reset.yml --syntax-check -i inventory/sample/hosts.ini
+ansible-playbook update_cluster.yml --syntax-check -i inventory/sample/hosts.ini
 ```
 
 Run focused regression scripts when their related files change. The mapping is defined in
